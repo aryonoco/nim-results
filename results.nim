@@ -192,7 +192,7 @@ type
     ## Returning a `ref E` allows introducing dynamically typed error
     ## information, similar to exceptions.
     ##
-    ## # Other implemenations in nim
+    ## # Other implementations in nim
     ##
     ## There are other implementations in nim that you might prefer:
     ## * Either from nimfp: https://github.com/vegansk/nimfp/blob/master/src/fp/either.nim
@@ -278,7 +278,7 @@ type
     ##   the relative performance of the happy path will depend on the structure
     ##   of the code: how many exception handlers there are, how much unwinding
     ##   happens. `setjmp` works by taking a snapshot of the full CPU state and
-    ##   saving it to memory when enterting a try block (or an implict try
+    ##   saving it to memory when entering a try block (or an implicit try
     ##   block, such as is introduced with `defer` and similar constructs).
     ## * an efficient exception handling mechanism (like the C++ backend or
     ##   `nlvm`) will usually have a lower cost on the happy path because the
@@ -403,33 +403,50 @@ func raiseResultOk[T, E](self: Result[T, E]) {.noreturn, noinline.} =
   when T is void:
     raise (ref ResultError[void])(msg: "Trying to access error with value")
   else:
-    raise (ref ResultError[T])(
-      msg: "Trying to access error with value", error: self.vResultPrivate
-    )
+    case self.oResultPrivate
+    of true:
+      raise (ref ResultError[T])(
+        msg: "Trying to access error with value", error: self.vResultPrivate
+      )
+    of false:
+      raise (ref ResultError[void])(msg: "Trying to access error with value")
 
 func raiseResultError[T, E](self: Result[T, E]) {.noreturn, noinline.} =
   # noinline because raising should take as little space as possible at call
   # site
   mixin toException
 
-  when E is ref Exception:
-    if self.eResultPrivate.isNil: # for example Result.default()!
-      raise (ref ResultError[void])(msg: "Trying to access value with err (nil)")
-    raise self.eResultPrivate
-  elif E is void:
+  when E is void:
     raise (ref ResultError[void])(msg: "Trying to access value with err")
-  elif compiles(toException(self.eResultPrivate)):
-    raise toException(self.eResultPrivate)
-  elif compiles($self.eResultPrivate):
-    raise (ref ResultError[E])(error: self.eResultPrivate, msg: $self.eResultPrivate)
   else:
-    raise (ref ResultError[E])(
-      msg: "Trying to access value with err", error: self.eResultPrivate
-    )
+    case self.oResultPrivate
+    of false:
+      when E is ref Exception:
+        if self.eResultPrivate.isNil: # for example Result.default()!
+          raise (ref ResultError[void])(msg: "Trying to access value with err (nil)")
+        raise self.eResultPrivate
+      elif compiles(toException(self.eResultPrivate)):
+        raise toException(self.eResultPrivate)
+      elif compiles($self.eResultPrivate):
+        raise (ref ResultError[E])(
+          error: self.eResultPrivate, msg: $self.eResultPrivate
+        )
+      else:
+        raise (ref ResultError[E])(
+          msg: "Trying to access value with err", error: self.eResultPrivate
+        )
+    of true:
+      raise (ref ResultError[void])(msg: "Trying to access value with err")
 
+# Local patch (jmap-client): probe effect-PROVABILITY, not mere typecheckability.
+# The derived $ over a self-referential value tree (an object nesting a seq of
+# itself) typechecks yet never reaches an effect-inference fixed point, so this
+# noSideEffect func cannot call it and .error stops compiling for every Result
+# carrying such a type. The closure probe keeps the rich "msg: value" defect
+# where purity is provable and degrades to message-only where it is not.
 func raiseResultDefect(m: string, v: auto) {.noreturn, noinline.} =
   mixin `$`
-  when compiles($v):
+  when compiles((func (x: typeof(v)): string {.noSideEffect.} = $x)(v)):
     raise (ref ResultDefect)(msg: m & ": " & $v)
   else:
     raise (ref ResultDefect)(msg: m)
@@ -705,12 +722,13 @@ func mapConvertErr*[T, E0](self: Result[T, E0], E1: type): Result[T, E1] {.inlin
   when E0 is E1:
     result = self
   else:
-    if self.oResultPrivate:
+    case self.oResultPrivate
+    of true:
       when T is void:
         result.ok()
       else:
         result.ok(self.vResultPrivate)
-    else:
+    of false:
       when E1 is void:
         result.err()
       else:
@@ -719,12 +737,13 @@ func mapConvertErr*[T, E0](self: Result[T, E0], E1: type): Result[T, E1] {.inlin
 func mapCastErr*[T, E0](self: Result[T, E0], E1: type): Result[T, E1] {.inline.} =
   ## Convert result value to A using a cast
   ## Would be nice with nicer syntax...
-  if self.oResultPrivate:
+  case self.oResultPrivate
+  of true:
     when T is void:
       result.ok()
     else:
       result.ok(self.vResultPrivate)
-  else:
+  of false:
     result.err(cast[E1](self.eResultPrivate))
 
 template `and`*[T0, E, T1](self: Result[T0, E], other: Result[T1, E]): Result[T1, E] =
@@ -831,34 +850,37 @@ template capture*[E: Exception](T: type, someExceptionExpr: ref E): Result[T, re
 func `==`*[T0: not void, E0: not void, T1: not void, E1: not void](
     lhs: Result[T0, E0], rhs: Result[T1, E1]
 ): bool {.inline.} =
-  if lhs.oResultPrivate != rhs.oResultPrivate:
-    false
-  else:
-    case lhs.oResultPrivate # and rhs.oResultPrivate implied
-    of true:
-      lhs.vResultPrivate == rhs.vResultPrivate
-    of false:
-      lhs.eResultPrivate == rhs.eResultPrivate
+  case lhs.oResultPrivate
+  of true:
+    case rhs.oResultPrivate
+    of true: lhs.vResultPrivate == rhs.vResultPrivate
+    of false: false
+  of false:
+    case rhs.oResultPrivate
+    of true: false
+    of false: lhs.eResultPrivate == rhs.eResultPrivate
 
 func `==`*[E0, E1](lhs: Result[void, E0], rhs: Result[void, E1]): bool {.inline.} =
-  if lhs.oResultPrivate != rhs.oResultPrivate:
-    false
-  else:
-    case lhs.oResultPrivate # and rhs.oResultPrivate implied
-    of true:
-      true
-    of false:
-      lhs.eResultPrivate == rhs.eResultPrivate
+  case lhs.oResultPrivate
+  of true:
+    case rhs.oResultPrivate
+    of true: true
+    of false: false
+  of false:
+    case rhs.oResultPrivate
+    of true: false
+    of false: lhs.eResultPrivate == rhs.eResultPrivate
 
 func `==`*[T0, T1](lhs: Result[T0, void], rhs: Result[T1, void]): bool {.inline.} =
-  if lhs.oResultPrivate != rhs.oResultPrivate:
-    false
-  else:
-    case lhs.oResultPrivate # and rhs.oResultPrivate implied
-    of true:
-      lhs.vResultPrivate == rhs.vResultPrivate
-    of false:
-      true
+  case lhs.oResultPrivate
+  of true:
+    case rhs.oResultPrivate
+    of true: lhs.vResultPrivate == rhs.vResultPrivate
+    of false: false
+  of false:
+    case rhs.oResultPrivate
+    of true: false
+    of false: true
 
 func value*[E](self: Result[void, E]) {.inline.} =
   ## Fetch value of result if set, or raise Defect
